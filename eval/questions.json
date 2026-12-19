@@ -1,0 +1,22 @@
+[
+  {"id": 1, "question": "How many days of paid annual leave do full-time Nimbus employees get?", "source": "nimbus_employee_handbook.pdf", "page": 2, "answer": "27 days", "keywords": ["27"]},
+  {"id": 2, "question": "Until when must carried-over vacation days be used?", "source": "nimbus_employee_handbook.pdf", "page": 2, "answer": "Before March 31", "keywords": ["March 31"]},
+  {"id": 3, "question": "How long is the probation period for new employees?", "source": "nimbus_employee_handbook.pdf", "page": 1, "answer": "Four months", "keywords": ["four months", "4 months"]},
+  {"id": 4, "question": "What is the hotel limit per night in London?", "source": "nimbus_employee_handbook.pdf", "page": 3, "answer": "220 euros", "keywords": ["220"]},
+  {"id": 5, "question": "When is premium economy allowed on business flights?", "source": "nimbus_employee_handbook.pdf", "page": 3, "answer": "For flights longer than 6 hours", "keywords": ["6 hours", "six hours"]},
+  {"id": 6, "question": "How quickly must a lost laptop be reported?", "source": "nimbus_employee_handbook.pdf", "page": 4, "answer": "Within 1 hour of discovering the loss", "keywords": ["1 hour", "one hour"]},
+  {"id": 7, "question": "How many weeks of paid parental leave does Nimbus offer?", "source": "nimbus_employee_handbook.pdf", "page": 2, "answer": "20 weeks", "keywords": ["20 weeks"]},
+  {"id": 8, "question": "What is the home office stipend amount?", "source": "nimbus_employee_handbook.pdf", "page": 1, "answer": "650 euros, one time", "keywords": ["650"]},
+  {"id": 9, "question": "How often should the sediment filter of the X200 be replaced?", "source": "aquaflow_x200_manual.pdf", "page": 3, "answer": "Every 6 months", "keywords": ["6 months", "six months"]},
+  {"id": 10, "question": "What does error code E2 mean on the water purifier?", "source": "aquaflow_x200_manual.pdf", "page": 4, "answer": "Leak detected", "keywords": ["leak"]},
+  {"id": 11, "question": "What is the capacity of the X200 storage tank?", "source": "aquaflow_x200_manual.pdf", "page": 1, "answer": "4.5 liters", "keywords": ["4.5"]},
+  {"id": 12, "question": "How long does the first flush cycle take after installation?", "source": "aquaflow_x200_manual.pdf", "page": 2, "answer": "15 minutes", "keywords": ["15 minutes"]},
+  {"id": 13, "question": "How can I extend the purifier warranty to 5 years?", "source": "aquaflow_x200_manual.pdf", "page": 5, "answer": "Register online within 30 days of purchase", "keywords": ["30 days", "register"]},
+  {"id": 14, "question": "How do I reset the filter counter after replacing a filter?", "source": "aquaflow_x200_manual.pdf", "page": 3, "answer": "Hold the F button and power button together for 5 seconds", "keywords": ["5 seconds", "F button"]},
+  {"id": 15, "question": "What was Greenfield's net profit in 2025?", "source": "greenfield_annual_report_2025.pdf", "page": 2, "answer": "142 million euros", "keywords": ["142"]},
+  {"id": 16, "question": "How many members did Greenfield Cooperative Bank have in 2025?", "source": "greenfield_annual_report_2025.pdf", "page": 1, "answer": "412,000 members", "keywords": ["412,000", "412 000", "412000"]},
+  {"id": 17, "question": "What is Greenfield's target year for net zero financed emissions?", "source": "greenfield_annual_report_2025.pdf", "page": 3, "answer": "2045", "keywords": ["2045"]},
+  {"id": 18, "question": "What is Nimbus Robotics' stock ticker symbol?", "source": null, "page": null, "answer": null, "keywords": []},
+  {"id": 19, "question": "Does the AquaFlow X200 support Wi-Fi or a smartphone app?", "source": null, "page": null, "answer": null, "keywords": []},
+  {"id": 20, "question": "Who won the 2022 FIFA World Cup?", "source": null, "page": null, "answer": null, "keywords": []}
+]
