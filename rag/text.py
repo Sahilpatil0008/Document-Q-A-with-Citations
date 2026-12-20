@@ -64,11 +64,22 @@ def _paragraphs(text: str) -> list[str]:
     return paras
 
 
+_ABBREV = re.compile(
+    r"(?:\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|Mt|vs|etc|No|Nos|Fig|Figs|Eq|Vol|pp|al|approx|Dept|Univ|Inc|Ltd|Co|Corp)"
+    r"|\b(?:e\.g|i\.e)|\b[A-Z])\.$"
+)
+
+
 def split_sentences(text: str) -> list[str]:
+    """Sentences; does not break after abbreviations like 'Prof.', 'Dr.', 'e.g.' or initials ('S. L. Lahudkar')."""
     out = []
     for para in _paragraphs(text):
-        for sent in _SENT_END.split(re.sub(r"\s+", " ", para)):
-            sent = sent.strip()
-            if len(sent) > 2:
-                out.append(sent)
+        pieces = _SENT_END.split(re.sub(r"\s+", " ", para))
+        merged: list[str] = []
+        for piece in pieces:
+            if merged and _ABBREV.search(merged[-1]):
+                merged[-1] = f"{merged[-1]} {piece}"
+            else:
+                merged.append(piece)
+        out.extend(m.strip() for m in merged if len(m.strip()) > 2)
     return out

@@ -4,6 +4,7 @@ Embeddings use Chroma's built-in all-MiniLM-L6-v2 ONNX model: free, runs on CPU,
 no API key. It reads at most ~256 word-pieces per chunk, so very large chunks
 are partly ignored when embedding (the eval shows the effect).
 """
+import threading
 from dataclasses import dataclass
 
 import chromadb
@@ -12,6 +13,28 @@ from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
 
 from .bm25 import BM25
 from .chunker import Chunk
+from .text import term_in, tokenize
+
+# Words that say how to ask, not what to find; heading numbering like "chapter 6"
+_GENERIC = {stem for w in "project report document paper section chapter detail list main give brief summary "
+            "mention mentioned used use".split() for stem in tokenize(w)}
+_NUMBERING = {"chapter", "section", "part", "unit"}
+
+
+def _toc_like(text: str) -> bool:
+    """Table of contents / list of figures: mostly short lines and no running prose."""
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    if len(lines) < 6:
+        return False
+    if any(len(l.split()) >= 14 for l in lines):
+        return False
+    short = sum(len(l.split()) <= 10 for l in lines)
+    return short / len(lines) > 0.8
+
+
+# The tokenizer and ONNX session are shared; web servers call them from several threads at once
+_EMBED_LOCK = threading.RLock()
+
 
 class FastMiniLM(ONNXMiniLM_L6_V2):
     """Chroma's MiniLM, but each batch is padded to its longest text instead of always 256 tokens.
@@ -20,6 +43,10 @@ class FastMiniLM(ONNXMiniLM_L6_V2):
     """
 
     def _forward(self, documents: list[str], batch_size: int = 32) -> np.ndarray:
+        with _EMBED_LOCK:
+            return self._forward_unlocked(documents, batch_size)
+
+    def _forward_unlocked(self, documents: list[str], batch_size: int) -> np.ndarray:
         tok = self.tokenizer
         tok.enable_truncation(max_length=256)
         tok.enable_padding(pad_id=0, pad_token="[PAD]")  # pad to longest in batch
@@ -43,8 +70,9 @@ _CACHE_MAX = 50_000
 
 def embedder() -> FastMiniLM:
     global _EMBEDDER
-    if _EMBEDDER is None:
-        _EMBEDDER = FastMiniLM(preferred_providers=["CPUExecutionProvider"])
+    with _EMBED_LOCK:
+        if _EMBEDDER is None:
+            _EMBEDDER = FastMiniLM(preferred_providers=["CPUExecutionProvider"])
     return _EMBEDDER
 
 
@@ -124,6 +152,62 @@ class VectorStore:
 
     def bm25(self) -> BM25:
         return self._all()["bm25"]
+
+    def first_chunk(self, source: str) -> Retrieved | None:
+        """The first chunk of a document's first page with text: title, authors, organisation."""
+        c = self._all()
+        best = None
+        for i, m in enumerate(c["metas"]):
+            if m["source"] == source:
+                key = (int(m["page"]), int(m.get("chunk_index", 0)))
+                if best is None or key < best[0]:
+                    best = (key, i)
+        if best is None:
+            return None
+        i = best[1]
+        return Retrieved(text=c["docs"][i], source=source, page=int(c["metas"][i]["page"]), score=0.0)
+
+    def section(self, query: str, sources: list[str] | None = None, max_sections: int = 2,
+                follow: int = 1) -> list[Retrieved]:
+        """Chunks under a heading that names what the question asks for ("future scope", "abstract").
+
+        Similarity search often prefers the table of contents for such questions, because it repeats
+        the heading words without the content, so TOC-like chunks are skipped here.
+        Returns the chunk holding each matching heading plus `follow` chunks after it.
+        """
+        q = {t for t in tokenize(query) if t not in _GENERIC}
+        if not q:
+            return []
+        c = self._all()
+        order = sorted(range(len(c["docs"])), key=lambda i: (c["metas"][i]["source"], int(c["metas"][i]["page"]),
+                                                             int(c["metas"][i].get("chunk_index", 0))))
+        hits = []  # (extra heading words, position in order)
+        for pos, i in enumerate(order):
+            m = c["metas"][i]
+            if sources and m["source"] not in sources:
+                continue
+            text = c["docs"][i]
+            if _toc_like(text):
+                continue
+            for line in text.splitlines():
+                line = line.strip()
+                words = line.split()
+                if not words or len(words) > 8 or line.endswith((".", ",", ";")):
+                    continue
+                terms = set(tokenize(line)) - _NUMBERING
+                if terms and all(term_in(t, terms) for t in q):
+                    hits.append((len(terms) - len(q), pos))
+                    break
+        out, taken = [], set()
+        for _, pos in sorted(hits)[:max_sections]:
+            first = c["metas"][order[pos]]
+            for j in order[pos : pos + 1 + follow]:
+                m = c["metas"][j]
+                if m["source"] != first["source"] or j in taken:
+                    continue
+                taken.add(j)
+                out.append(Retrieved(text=c["docs"][j], source=m["source"], page=int(m["page"]), score=0.0))
+        return out
 
     def search(self, query: str, k: int = 4, candidates: int = 20) -> list[Retrieved]:
         """Hybrid search: rank by embeddings and by BM25, merge with reciprocal rank fusion."""

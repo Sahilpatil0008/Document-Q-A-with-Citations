@@ -83,3 +83,47 @@ def test_query_is_fast(qa):
     qa.ask("warm up")
     ans = qa.ask("What does error code E2 mean?")
     assert ans.total_ms < 1000
+
+
+def test_sentence_split_keeps_abbreviations():
+    s = split_sentences("Guided by Prof. Dr. A. Mir, e.g. weekly. Next sentence here.")
+    assert s == ["Guided by Prof. Dr. A. Mir, e.g. weekly.", "Next sentence here."]
+
+
+def test_generative_mode_cites_pages_and_refuses():
+    from rag.generator import parse
+
+    pages = [
+        Page("r.pdf", 1, "SMART CAMPUS PORTAL\nA Project Report\nSubmitted by Asha Rao"),
+        Page("r.pdf", 2, "CONTENTS\n1 Introduction\n2 Design\n3 Results\n4 Future Scope\n5 References"),
+        Page("r.pdf", 9, "4. Future Scope\nThe portal will add a mobile app and offline attendance in the next phase."),
+    ]
+    import re
+
+    def fake(messages):  # stands in for the LLM: cites the passage that mentions the mobile app
+        blocks = re.split(r"\n\n(?=\[\d+\] \()", messages[-1]["content"])
+        n = next(re.match(r"\W*\[(\d+)\]", b).group(1) for b in blocks if "mobile app" in b)
+        return f"The portal will add a mobile app [{n}]."
+
+    qa = DocQA(Settings(), store=VectorStore(None, f"g_{uuid.uuid4().hex[:8]}"), log_path=None, generate=fake)
+    qa.ingest_pages(pages)
+    ctx = qa.context("What is the future scope?")
+    assert 1 in [c.page for c in ctx]  # the title page is always included
+    assert 9 in [c.page for c in ctx]  # the section itself, not only the table of contents
+    ans = qa.ask("What is the future scope?")
+    assert not ans.refused and ans.mode == "generative"
+    cited = {c.page for c in ans.citations}
+    assert cited and cited <= {c.page for c in ctx}
+    assert ans.answer.endswith("[1].") and "mobile app" in ans.citations[0].quote
+
+    qa.generate = lambda m: "I don't know."
+    assert qa.ask("Who won the World Cup?").answer == IDK
+    assert parse("Fact [1][9].", 2).used == [1]
+
+
+def test_fix_names_restores_passage_spelling():
+    from rag.generator import fix_names
+    from rag.vector_store import Retrieved
+
+    p = [Retrieved("Submitted by YASH PRADIP KUTAL at JSPM University", "r.pdf", 1, 0.0)]
+    assert fix_names("Yash Pradip Kotal, JSPM University, using Java", p) == "Yash Pradip Kutal, JSPM University, using Java"

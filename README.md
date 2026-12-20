@@ -1,10 +1,12 @@
 # 📄 Document Q&A with Citations
 
-Upload PDFs and ask questions. Every answer is **quoted from your documents** with its **file name and page number**, the cited page is shown with the quote **highlighted**, and the app says **"I don't know"** when the documents don't contain the answer.
+Upload PDFs and ask questions. Every answer cites its **file name and page number**, the cited page is shown with the supporting sentence **highlighted**, and the app says **"I don't know"** when the documents don't contain the answer.
 
-**Runs 100% locally: no API key, no account, $0 per question.** Answers take about 20 ms.
+**No API key, no paid service, $0 per question.** Two answer modes:
+- **Written answers (live demo):** the open model **Qwen2.5-7B-Instruct** runs on the Space's free ZeroGPU and writes the answer from the retrieved passages only, with `[n]` citations after each sentence. Typical answer: 1–10 s.
+- **Quoted answers (local, CPU only):** the best sentences are copied word for word, about 20 ms per question. The live demo also falls back to this mode if the GPU is busy.
 
-**Stack:** Python · Streamlit · Chroma (vector DB) · PyMuPDF · MiniLM embeddings (ONNX, CPU) · BM25
+**Stack:** Python · Streamlit / Gradio · Chroma (vector DB) · PyMuPDF · MiniLM embeddings (ONNX, CPU) · BM25 · Qwen2.5-7B-Instruct (transformers, ZeroGPU)
 
 > **Live demo:** https://huggingface.co/spaces/sahilpatil8205/document-q-a-with-citations (Gradio version on Hugging Face Spaces)
 
@@ -34,10 +36,18 @@ question ──────────────► embedding search + keywor
 | 3. Embed with MiniLM, store in Chroma, plus a BM25 keyword index | `rag/vector_store.py`, `rag/bm25.py` |
 | 4. Hybrid retrieval of the top-k chunks | `rag/vector_store.py` |
 | 5. Extractive answer with citations, plus the retrieved chunks and a highlighted page preview | `rag/answerer.py`, `rag/pipeline.py`, `app.py` |
+| 5b. Written answer (live demo): numbered passages + the first page of each document + the section whose heading matches the question go to Qwen2.5-7B-Instruct, which must cite `[n]` or say "I don't know" | `rag/generator.py`, `rag/pipeline.py`, `gradio_app.py` |
 | 6. Refusal: low confidence means "I don't know" | `rag/answerer.py` |
 | Logging: latency and confidence per query go to `logs/queries.jsonl` | `rag/pipeline.py` |
 
-**Why extractive (no LLM)?**
+**Making it work on real reports (e.g. a 53-page project report)**
+- **Title page always included.** "What is the title?", "Who are the team members?" or "Who is the guide?" rarely match the title page by similarity, so the first chunk of each retrieved document is always added to the model's context.
+- **Section lookup that skips the table of contents.** For "what is the future scope / abstract / conclusion", similarity search prefers the contents page, which repeats the heading without the content. `VectorStore.section()` finds the real heading in a prose page, skipping chunks that look like a TOC, and adds that section.
+- **Abbreviation-aware sentence splitting**, so "Prof. Dr. Waseem Mir" isn't cut at "Prof.".
+- **Name spelling check.** If the model changes one letter of a name that's in the passages ("KUTAL" → "Kotal"), it's snapped back to the PDF's spelling.
+- **Small GPU reservation per question** (15 s, ×1.5 by ZeroGPU), so visitors' free daily ZeroGPU quota lasts many questions.
+
+**Why also keep extractive (no LLM) mode?**
 - **Faithful by design.** The answer can't contain anything the document doesn't say, because it *is* the document's text. The eval checks this automatically against the PDF.
 - **Free and fast.** It runs on a laptop CPU or the free Streamlit Cloud tier, with no API key and about 20 ms per question.
 - **Trade-off:** it answers with the source sentence(s), for example "Full-time employees receive 27 days of paid annual leave per calendar year", rather than a rewritten summary. It works best for factual lookup questions, not "summarize this whole report".
@@ -139,7 +149,7 @@ hf repos create <user>/document-q-a-with-citations --type space --space-sdk grad
 hf upload <user>/document-q-a-with-citations /tmp/space . --repo-type space
 ```
 
-Free accounts can't host Docker or `cpu-basic` Spaces, so it runs on ZeroGPU with one placeholder GPU function that is never called. All the work happens on the CPU, so visitors use no GPU quota. With a PRO account, the `Dockerfile` runs the Streamlit version as a Docker Space instead.
+Free accounts can't host Docker or `cpu-basic` Spaces, so it runs on ZeroGPU (free). Retrieval runs on the CPU; only answer writing uses the GPU, through one `@spaces.GPU` function. Each question uses some of the visitor's daily ZeroGPU quota (more for visitors who are logged in to Hugging Face); when it runs out, the app answers in quote mode instead of failing. Set `USE_LLM=0` on the Space to run quote mode only. With a PRO account, the `Dockerfile` runs the Streamlit version as a Docker Space instead.
 
 Each visitor gets a separate in-memory index, so people never see each other's files.
 
@@ -151,8 +161,8 @@ Each visitor gets a separate in-memory index, so people never see each other's f
 pytest -q
 ```
 
-The tests cover chunk overlap and metadata, page extraction, text helpers, a word-for-word quote check against the cited PDF page, all three "I don't know" cases, an empty index, and a speed check.
+The tests cover chunk overlap and metadata, page extraction, text helpers, a word-for-word quote check against the cited PDF page, all three "I don't know" cases, an empty index, a speed check, abbreviation-aware sentence splitting, the written-answer mode with a stand-in model (title page and section in context, citations renumbered, refusal), and the name spelling check.
 
 ## Resume bullet
 
-> Built a document Q&A web app (Python, Streamlit, Chroma, PyMuPDF) that answers from uploaded PDFs with file + page citations, highlights the quote on the page, and refuses when evidence is missing. Uses hybrid retrieval (MiniLM + BM25) and a 20-question eval: 100% answer, citation and refusal accuracy, hit@3 = 1.0, ~20 ms average latency, $0 per query. Sped up embedding 20× by replacing fixed 256-token padding with per-batch padding.
+> Built a document Q&A web app (Python, Gradio/Streamlit, Chroma, PyMuPDF, Qwen2.5-7B on Hugging Face ZeroGPU) that answers from uploaded PDFs with file + page citations, highlights the supporting sentence on the page, and refuses when evidence is missing, with no paid API. Uses hybrid retrieval (MiniLM + BM25) plus title-page and section-heading lookup, and a 20-question eval of the extractive mode: 100% answer, citation and refusal accuracy, hit@3 = 1.0, ~20 ms average latency, $0 per query. Sped up embedding 20× by replacing fixed 256-token padding with per-batch padding.

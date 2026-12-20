@@ -16,6 +16,7 @@ class Settings:
 
     # Retrieval
     top_k: int = field(default_factory=lambda: _env("TOP_K", 4, int))
+    llm_top_k: int = field(default_factory=lambda: _env("LLM_TOP_K", 6, int))  # passages given to the LLM
 
     # Answering: below this confidence the app says "I don't know"
     min_confidence: float = field(default_factory=lambda: _env("MIN_CONFIDENCE", 0.40, float))
