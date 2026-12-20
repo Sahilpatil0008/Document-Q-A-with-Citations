@@ -4,4 +4,3 @@ chromadb>=1.0
 tokenizers<0.23
 numpy>=1.26
 streamlit>=1.40
-pytest>=8.0
