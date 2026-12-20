@@ -6,7 +6,7 @@ Upload PDFs and ask questions. Every answer is **quoted from your documents** wi
 
 **Stack:** Python · Streamlit · Chroma (vector DB) · PyMuPDF · MiniLM embeddings (ONNX, CPU) · BM25
 
-> Live demo: _add your Streamlit Cloud link here_
+> **Live demo:** https://huggingface.co/spaces/sahilpatil8205/document-q-a-with-citations (Gradio version on Hugging Face Spaces)
 
 ---
 
@@ -125,7 +125,21 @@ The default is 0.40, in the middle of the safe range. Caveats:
 3. Click Deploy. No secrets or API keys are needed.
 4. Put the link at the top of this README and on your resume.
 
-**Hugging Face Spaces:** create a Space that runs Streamlit and upload this repo. Nothing else is needed.
+**Hugging Face Spaces (free account): Gradio version.** `gradio_app.py` is the same app built with Gradio; `space/` has the Space README and requirements.
+
+```bash
+bash space/build.sh /tmp/space
+```
+
+```bash
+hf repos create <user>/document-q-a-with-citations --type space --space-sdk gradio --flavor zero-a10g --public
+```
+
+```bash
+hf upload <user>/document-q-a-with-citations /tmp/space . --repo-type space
+```
+
+Free accounts can't host Docker or `cpu-basic` Spaces, so it runs on ZeroGPU with one placeholder GPU function that is never called. All the work happens on the CPU, so visitors use no GPU quota. With a PRO account, the `Dockerfile` runs the Streamlit version as a Docker Space instead.
 
 Each visitor gets a separate in-memory index, so people never see each other's files.
 
