@@ -4,6 +4,7 @@ Embeddings use Chroma's built-in all-MiniLM-L6-v2 ONNX model: free, runs on CPU,
 no API key. It reads at most ~256 word-pieces per chunk, so very large chunks
 are partly ignored when embedding (the eval shows the effect).
 """
+import re
 import threading
 from dataclasses import dataclass
 
@@ -13,11 +14,14 @@ from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
 
 from .bm25 import BM25
 from .chunker import Chunk
-from .text import term_in, tokenize
+from collections import Counter
+
+from .text import correct_spelling, term_in, tokenize
 
 # Words that say how to ask, not what to find; heading numbering like "chapter 6"
-_GENERIC = {stem for w in "project report document paper section chapter detail list main give brief summary "
-            "mention mentioned used use".split() for stem in tokenize(w)}
+_GENERIC = {stem for w in "project report document paper section chapter detail details list main give brief summary "
+            "summarize summarise summarization overview explain describe elaborate write short key point points "
+            "mention mentioned used use tell".split() for stem in tokenize(w)}
 _NUMBERING = {"chapter", "section", "part", "unit"}
 
 
@@ -64,6 +68,15 @@ class FastMiniLM(ONNXMiniLM_L6_V2):
 
 
 _EMBEDDER = None
+_ENGLISH: frozenset | None = None
+
+
+def english_words() -> frozenset:
+    """~22k common English words: the whole-word entries of MiniLM's tokenizer vocabulary."""
+    global _ENGLISH
+    if _ENGLISH is None:
+        _ENGLISH = frozenset(w for w in embedder().tokenizer.get_vocab() if w.isalpha() and w.islower())
+    return _ENGLISH
 _CACHE: dict[str, np.ndarray] = {}
 _CACHE_MAX = 50_000
 
@@ -145,13 +158,28 @@ class VectorStore:
             data = self.collection.get(include=["documents", "metadatas", "embeddings"])
             emb = np.asarray(data["embeddings"], dtype=np.float32)
             emb = emb / np.clip(np.linalg.norm(emb, axis=1, keepdims=True), 1e-9, None)
+            vocab = Counter(w for d in data["documents"] for w in re.findall(r"[a-z]{3,}", d.lower()))
             self._cache = {"docs": data["documents"], "metas": data["metadatas"], "emb": emb,
-                           "bm25": BM25(data["documents"])}
+                           "bm25": BM25(data["documents"]), "vocab": vocab}
             self._cache_key = key
         return self._cache
 
     def bm25(self) -> BM25:
         return self._all()["bm25"]
+
+    def correct(self, question: str) -> str:
+        """The question with typos fixed against the indexed documents' vocabulary."""
+        if self.count() == 0:
+            return question
+        return correct_spelling(question, self._all()["vocab"], english_words())
+
+    def opening(self, source: str, n: int = 2) -> list[Retrieved]:
+        """The first `n` chunks of a document, in reading order."""
+        c = self._all()
+        idx = [i for i, m in enumerate(c["metas"]) if m["source"] == source]
+        idx.sort(key=lambda i: (int(c["metas"][i]["page"]), int(c["metas"][i].get("chunk_index", 0))))
+        return [Retrieved(text=c["docs"][i], source=source, page=int(c["metas"][i]["page"]), score=0.0)
+                for i in idx[:n]]
 
     def first_chunk(self, source: str) -> Retrieved | None:
         """The first chunk of a document's first page with text: title, authors, organisation."""

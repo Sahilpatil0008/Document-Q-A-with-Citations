@@ -3,10 +3,10 @@
 Upload PDFs and ask questions. Every answer cites its **file name and page number**, the cited page is shown with the supporting sentence **highlighted**, and the app says **"I don't know"** when the documents don't contain the answer.
 
 **No API key, no paid service, $0 per question.** Two answer modes:
-- **Written answers (live demo):** the open model **Qwen2.5-7B-Instruct** runs on the Space's free ZeroGPU and writes the answer from the retrieved passages only, with `[n]` citations after each sentence. Typical answer: 1–10 s.
-- **Quoted answers (local, CPU only):** the best sentences are copied word for word, about 20 ms per question. The live demo also falls back to this mode if the GPU is busy.
+- **Written answers (live demo and local):** the open model **Qwen2.5-1.5B-Instruct** (4-bit GGUF, ~1.1 GB) runs on the **CPU with llama.cpp** and writes the answer from the retrieved passages only, with `[n]` citations. No GPU, no API key, no usage limit. About 5–10 s per answer on the Space, streamed word by word.
+- **Quoted answers (fallback):** without llama-cpp-python (or with `USE_LLM=0`), the best sentences are copied word for word, about 20 ms per question.
 
-**Stack:** Python · Streamlit / Gradio · Chroma (vector DB) · PyMuPDF · MiniLM embeddings (ONNX, CPU) · BM25 · Qwen2.5-7B-Instruct (transformers, ZeroGPU)
+**Stack:** Python · Gradio / Streamlit · Chroma (vector DB) · PyMuPDF · MiniLM embeddings (ONNX, CPU) · BM25 · Qwen2.5-1.5B-Instruct (llama.cpp, CPU)
 
 > **Live demo:** https://huggingface.co/spaces/sahilpatil8205/document-q-a-with-citations (Gradio version on Hugging Face Spaces)
 
@@ -36,7 +36,7 @@ question ──────────────► embedding search + keywor
 | 3. Embed with MiniLM, store in Chroma, plus a BM25 keyword index | `rag/vector_store.py`, `rag/bm25.py` |
 | 4. Hybrid retrieval of the top-k chunks | `rag/vector_store.py` |
 | 5. Extractive answer with citations, plus the retrieved chunks and a highlighted page preview | `rag/answerer.py`, `rag/pipeline.py`, `app.py` |
-| 5b. Written answer (live demo): numbered passages + the first page of each document + the section whose heading matches the question go to Qwen2.5-7B-Instruct, which must cite `[n]` or say "I don't know" | `rag/generator.py`, `rag/pipeline.py`, `gradio_app.py` |
+| 5b. Written answer: spelling-corrected question → the section whose heading matches it + top chunks + each document's title page (within a word budget) → Qwen2.5-1.5B-Instruct, which must cite `[n]` or say "I don't know"; each sentence's citation is then checked against the passages | `rag/generator.py`, `rag/llm_cpu.py`, `rag/pipeline.py`, `gradio_app.py` |
 | 6. Refusal: low confidence means "I don't know" | `rag/answerer.py` |
 | Logging: latency and confidence per query go to `logs/queries.jsonl` | `rag/pipeline.py` |
 
@@ -45,7 +45,11 @@ question ──────────────► embedding search + keywor
 - **Section lookup that skips the table of contents.** For "what is the future scope / abstract / conclusion", similarity search prefers the contents page, which repeats the heading without the content. `VectorStore.section()` finds the real heading in a prose page, skipping chunks that look like a TOC, and adds that section.
 - **Abbreviation-aware sentence splitting**, so "Prof. Dr. Waseem Mir" isn't cut at "Prof.".
 - **Name spelling check.** If the model changes one letter of a name that's in the passages ("KUTAL" → "Kotal"), it's snapped back to the PDF's spelling.
-- **Small GPU reservation per question** (15 s, ×1.5 by ZeroGPU), so visitors' free daily ZeroGPU quota lasts many questions.
+- **Spelling mistakes are fine.** Misspelled question words are matched to the closest word in the uploaded documents ("wat is titel of projct" → "title of project"). Real English words are never changed, so "annual" stays "annual".
+- **Citations are verified.** Small models often cite the wrong passage number, so each sentence is re-attributed to the passage that actually contains its words.
+- **Outside knowledge is rejected.** If most of an answer's words don't appear in the passages ("Argentina won the World Cup"), it becomes "I don't know".
+- **Overview questions** ("what is this?", "summarize the document") read each document's title page and abstract/introduction.
+- **Runs on any CPU.** The llama.cpp wheel is built portably (AVX2, no native-CPU tuning: `space/build_wheel.sh`), and the thread count comes from the container's real CPU limit, not the host's 192 cores.
 
 **Why also keep extractive (no LLM) mode?**
 - **Faithful by design.** The answer can't contain anything the document doesn't say, because it *is* the document's text. The eval checks this automatically against the PDF.
@@ -77,6 +81,18 @@ streamlit run app.py
 Then click **✨ Try with sample documents**, or upload your own PDFs. The first start downloads the embedding model (~80 MB) once.
 
 Settings (env vars or the ⚙️ panel in the sidebar): `CHUNK_TOKENS` (300), `OVERLAP_RATIO` (0.15), `TOP_K` (4), `MIN_CONFIDENCE` (0.40), `MAX_SENTENCES` (2).
+
+**Gradio app with written answers (same as the live demo).** The Streamlit app above quotes sentences; the Gradio app adds the CPU model:
+
+```bash
+pip install gradio llama-cpp-python
+```
+
+```bash
+python gradio_app.py
+```
+
+The first start downloads Qwen2.5-1.5B-Instruct (~1.1 GB) once. Options: `LLM_REPO` / `LLM_FILE` (another GGUF model, e.g. `Qwen/Qwen2.5-3B-Instruct-GGUF` for better answers on a fast CPU), `LLM_THREADS`, `LLM_TOP_K` (5), `LLM_CONTEXT_WORDS` (1000), `USE_LLM=0` for quote mode.
 
 ---
 
@@ -149,7 +165,7 @@ hf repos create <user>/document-q-a-with-citations --type space --space-sdk grad
 hf upload <user>/document-q-a-with-citations /tmp/space . --repo-type space
 ```
 
-Free accounts can't host Docker or `cpu-basic` Spaces, so it runs on ZeroGPU (free). Retrieval runs on the CPU; only answer writing uses the GPU, through one `@spaces.GPU` function. Each question uses some of the visitor's daily ZeroGPU quota (more for visitors who are logged in to Hugging Face); when it runs out, the app answers in quote mode instead of failing. Set `USE_LLM=0` on the Space to run quote mode only. With a PRO account, the `Dockerfile` runs the Streamlit version as a Docker Space instead.
+Free accounts can't host Docker or `cpu-basic` Spaces, so it runs on ZeroGPU hardware (free) with one placeholder GPU function that is never called. Everything, including the model, runs on the CPU, so visitors never hit a GPU quota. Build the llama.cpp wheel once with `bash space/build_wheel.sh /tmp/wheels`, then `LLAMA_WHEEL=/tmp/wheels/<file>.whl bash space/build.sh /tmp/space` puts it in the Space folder, where `requirements.txt` installs it from. With a PRO account, the `Dockerfile` runs the Streamlit version as a Docker Space instead.
 
 Each visitor gets a separate in-memory index, so people never see each other's files.
 
@@ -165,4 +181,4 @@ The tests cover chunk overlap and metadata, page extraction, text helpers, a wor
 
 ## Resume bullet
 
-> Built a document Q&A web app (Python, Gradio/Streamlit, Chroma, PyMuPDF, Qwen2.5-7B on Hugging Face ZeroGPU) that answers from uploaded PDFs with file + page citations, highlights the supporting sentence on the page, and refuses when evidence is missing, with no paid API. Uses hybrid retrieval (MiniLM + BM25) plus title-page and section-heading lookup, and a 20-question eval of the extractive mode: 100% answer, citation and refusal accuracy, hit@3 = 1.0, ~20 ms average latency, $0 per query. Sped up embedding 20× by replacing fixed 256-token padding with per-batch padding.
+> Built a document Q&A web app (Python, Gradio/Streamlit, Chroma, PyMuPDF, Qwen2.5-1.5B via llama.cpp on CPU) that answers any question about uploaded PDFs, tolerates spelling mistakes, cites file + page for every sentence, highlights the supporting sentence on the page, and refuses when evidence is missing, with no paid API or GPU. Uses hybrid retrieval (MiniLM + BM25) plus title-page and section-heading lookup, and a 20-question eval of the extractive mode: 100% answer, citation and refusal accuracy, hit@3 = 1.0, ~20 ms average latency, $0 per query. Sped up embedding 20× by replacing fixed 256-token padding with per-batch padding.

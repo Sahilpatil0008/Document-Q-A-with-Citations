@@ -127,3 +127,38 @@ def test_fix_names_restores_passage_spelling():
 
     p = [Retrieved("Submitted by YASH PRADIP KUTAL at JSPM University", "r.pdf", 1, 0.0)]
     assert fix_names("Yash Pradip Kotal, JSPM University, using Java", p) == "Yash Pradip Kutal, JSPM University, using Java"
+
+
+def test_attribute_fixes_wrong_citation_numbers():
+    from rag.generator import attribute
+    from rag.vector_store import Retrieved
+
+    p = [Retrieved("CONTENTS 1 Objectives 2 Scope", "r.pdf", 7, 0.0),
+         Retrieved("A report on SMART CAMPUS PORTAL submitted by Asha Rao", "r.pdf", 1, 0.0)]
+    text, used = attribute("Key points:\nThe title is SMART CAMPUS PORTAL. [1]", p)
+    assert text == "Key points:\nThe title is SMART CAMPUS PORTAL [2]." and used == [2]
+
+
+def test_spelling_correction_uses_document_words():
+    from rag.text import correct_spelling
+
+    vocab = {"title": 3, "project": 9, "guide": 2, "objectives": 4}
+    assert correct_spelling("wat is titel of projct", vocab) == "what is title of project"
+    assert correct_spelling("who won the world cup", vocab) == "who won the world cup"
+
+
+def test_attribute_keeps_titles_with_names():
+    from rag.generator import attribute
+    from rag.vector_store import Retrieved
+
+    p = [Retrieved("Guided by Prof. Dr. Waseem Mir", "r.pdf", 1, 0.0)]
+    assert attribute("The guide is Prof. Dr. Waseem Mir. [1]", p)[0] == "The guide is Prof. Dr. Waseem Mir [1]."
+
+
+def test_spelling_correction_keeps_real_words():
+    from rag.text import correct_spelling
+    from rag.vector_store import english_words
+
+    vocab = {"manual": 12, "title": 3, "project": 9}
+    q = correct_spelling("how many days of annual leave? titel of projct", vocab, english_words())
+    assert q == "how many days of annual leave? title of project"

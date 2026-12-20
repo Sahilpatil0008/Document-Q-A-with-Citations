@@ -1,72 +1,61 @@
-"""Gradio version of Document Q&A with Citations, for Hugging Face Spaces (ZeroGPU, free tier).
+"""Gradio version of Document Q&A with Citations, for Hugging Face Spaces.
 
-On the Space, answers are written by an open model (Qwen2.5-7B-Instruct) running on ZeroGPU, using only
-the retrieved passages, with [n] citations. No API key, no cost per question.
-Locally (no GPU) the app answers by quoting the best sentences instead.
+Answers are written by Qwen2.5-1.5B-Instruct running on the CPU with llama.cpp, using only the
+retrieved passages, with [n] citations. No API key, no GPU, no usage limit, $0 per question.
+If llama-cpp-python isn't installed, the app answers by quoting the best sentences instead.
+
 Local run:  python gradio_app.py
 """
 import os
 
-try:  # Hugging Face ZeroGPU runtime; must be imported before torch
+try:  # Hugging Face ZeroGPU runtime (the free Space hardware); imported first, as it requires
     import spaces
 except ImportError:  # running locally
     spaces = None
 
+import html
 import io
 import re
 import time
+import traceback
 import uuid
 from collections import OrderedDict
 from pathlib import Path
 
 import gradio as gr
+import pymupdf as fitz
 from PIL import Image
 
 from rag.config import Settings
 from rag.pipeline import Answer, DocQA
 from rag.preview import render_page
-from rag.vector_store import VectorStore, embed
+from rag.vector_store import Retrieved, VectorStore, embed
 
-LLM_ID = os.getenv("LLM_MODEL", "Qwen/Qwen2.5-7B-Instruct")
-GENERATE = None
-if spaces is not None and os.getenv("USE_LLM", "1") == "1":
-    import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
-    tokenizer = AutoTokenizer.from_pretrained(LLM_ID)
-    llm = AutoModelForCausalLM.from_pretrained(LLM_ID, dtype=torch.bfloat16).to("cuda").eval()
-
-    # Each question reserves this much of the visitor's daily ZeroGPU quota (spaces multiplies it by 1.5),
-    # so keep it close to the real generation time.
-    @spaces.GPU(duration=int(os.getenv("GPU_SECONDS", "15")))
-    def llm_generate(messages: list[dict]) -> str:
-        """Write an answer from the numbered passages (runs on the ZeroGPU worker)."""
-        t = time.perf_counter()
-        prompt = tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
-        inputs = tokenizer([prompt], return_tensors="pt").to("cuda")
-        with torch.inference_mode():
-            out = llm.generate(**inputs, max_new_tokens=256, do_sample=False, repetition_penalty=1.05,
-                               pad_token_id=tokenizer.eos_token_id)
-        new = out[0, inputs["input_ids"].shape[1]:]
-        print(f"[llm] {inputs['input_ids'].shape[1]} prompt + {len(new)} new tokens in {time.perf_counter() - t:.1f}s",
-              flush=True)
-        return tokenizer.decode(new, skip_special_tokens=True)
-
-    GENERATE = llm_generate
-elif spaces is not None:
+if spaces is not None:
     @spaces.GPU(duration=1)
     def _noop() -> None:
-        """ZeroGPU needs at least one GPU function; unused when the LLM is turned off."""
+        """ZeroGPU Spaces need one GPU function. Never called: everything runs on the CPU, so no quota is used."""
+
+LLM = None
+if os.getenv("USE_LLM", "1") == "1":
+    try:
+        from rag.llm_cpu import CpuLLM
+
+        LLM = CpuLLM()
+    except ImportError:
+        print("[llm] llama-cpp-python not installed: answering by quoting sentences", flush=True)
+MODEL_NAME = LLM.name if LLM else "Quote mode"
 
 HERE = Path(__file__).parent
 SAMPLE_DIR = HERE / "eval" / "sample_docs"
 SAMPLE_PDFS = sorted(SAMPLE_DIR.glob("*.pdf"))
+SAMPLE_NAMES = {p.name for p in SAMPLE_PDFS}
 EXAMPLES = [
+    "What is this document about?",
     "How many days of paid annual leave do employees get?",
     "What does error code E2 mean?",
+    "wat was greenfeild's net profit in 2025?",
     "How often should the sediment filter be replaced?",
-    "What was Greenfield's net profit in 2025?",
-    "How many members did Greenfield have in 2025?",
     "Who won the 2022 FIFA World Cup?",
 ]
 MAX_SESSIONS = 200
@@ -79,19 +68,33 @@ class Session:
 
     def __init__(self):
         self.qa = DocQA(Settings(), store=VectorStore(None, f"s_{uuid.uuid4().hex[:12]}"), log_path=None,
-                        generate=GENERATE)
+                        generate=LLM)
         self.pdfs: dict[str, bytes] = {}
+        self.pages: dict[str, int] = {}
         self.last_seen = time.time()
 
     def add(self, name: str, data: bytes) -> int:
+        with fitz.open(stream=data, filetype="pdf") as doc:
+            n_pages = doc.page_count
         n = self.qa.ingest_bytes(data, name)
         self.pdfs[name] = data
+        self.pages[name] = n_pages
         return n
+
+    def remove(self, name: str) -> None:
+        self.qa.store.delete_source(name)
+        self.pdfs.pop(name, None)
+        self.pages.pop(name, None)
 
     def load_samples(self) -> None:
         for pdf in SAMPLE_PDFS:
             if pdf.name not in self.pdfs:
                 self.add(pdf.name, pdf.read_bytes())
+
+    def clear(self) -> None:
+        self.qa.store.reset()
+        self.pdfs.clear()
+        self.pages.clear()
 
 
 SESSIONS: "OrderedDict[str, Session]" = OrderedDict()
@@ -111,110 +114,161 @@ def get_session(request: gr.Request | None) -> Session:
     return s
 
 
-def docs_markdown(s: Session) -> str:
+# ---------------- rendering ----------------
+def docs_html(s: Session, note: str = "") -> str:
     names = s.qa.store.sources()
     if not names:
-        return "_No documents yet. Upload PDFs or load the samples._"
-    lines = "\n".join(f"- 📄 `{n}`" for n in names)
-    return f"**{len(names)} document(s), {s.qa.store.count()} chunks indexed**\n\n{lines}"
+        body = '<div class="empty">No documents yet. Upload a PDF to start.</div>'
+    else:
+        items = "".join(
+            f'<li><span class="doc-icon">📄</span><span class="doc-name" title="{html.escape(n)}">{html.escape(n)}</span>'
+            f'<span class="doc-meta">{s.pages.get(n, "?")} p{" · sample" if n in SAMPLE_NAMES else ""}</span></li>'
+            for n in names
+        )
+        body = f'<ul class="doc-list">{items}</ul>'
+    count = f"{len(names)} document{'s' if len(names) != 1 else ''} · {s.qa.store.count()} passages indexed"
+    note_html = f'<div class="note">{note}</div>' if note else ""
+    return f'<div class="docs"><div class="docs-count">{count}</div>{body}{note_html}</div>'
+
+
+def _sup(text: str) -> str:
+    return re.sub(r"\s*\[(\d+)\]", r"<sup>[\1]</sup>", text)
 
 
 def format_answer(ans: Answer) -> str:
-    text = re.sub(r"\s*\[(\d+)\]", r" <sup>[\1]</sup>", ans.answer)
-    pct = round(ans.confidence * 100)
-    how = f"Written by {LLM_ID.split('/')[-1]} from the passages" if ans.mode == "generative" else "Quoted"
-    if ans.mode.startswith("extractive ("):
-        how = "Quoted (model busy, try again later for a written answer)"
-    if ans.refused and ans.mode == "generative":
-        how = f"{LLM_ID.split('/')[-1]} found no answer in the {len(ans.retrieved)} closest passages"
-    support = "" if ans.refused else f" · support {pct}%"
-    meta = f"<sub>{how}{support} · {ans.total_ms / 1000:.1f} s · $0.00</sub>"
+    meta = [f"{MODEL_NAME} on CPU" if ans.mode == "generative" else "Quoted from the document",
+            f"{ans.total_ms / 1000:.1f} s"]
+    if ans.corrected:
+        meta.append(f"searched for “{html.escape(ans.corrected, quote=False)}”")
+    meta_html = f'<div class="ans-meta">{" · ".join(meta)}</div>'
     if ans.refused:
-        return f"🤷 {text}\n\n{meta}"
-    sources = " · ".join(f"**[{c.n}]** {c.source}, p. {c.page}" for c in ans.citations)
-    return f"{text}\n\n📎 {sources}\n\n{meta}"
+        return (f"🤷 **I don't know.** The uploaded documents don't contain this information, "
+                f"so I won't guess.\n\n{meta_html}")
+    chips = " ".join(f'<span class="chip">[{c.n}] {html.escape(c.source)} · p. {c.page}</span>' for c in ans.citations)
+    return f"{_sup(ans.answer)}\n\n<div class=\"chips\">{chips}</div>{meta_html}"
 
 
-def chunks_markdown(ans: Answer) -> str:
-    if not ans.retrieved:
-        return "_Nothing retrieved._"
+def sources_html(ans: Answer | None) -> str:
+    if ans is None:
+        return '<div class="empty">Ask a question to see where the answer comes from.</div>'
+    if ans.refused:
+        return ('<div class="empty">No source: the closest passages didn\'t answer the question, '
+                "so the app didn't guess. Open “Passages read” below to see what it looked at.</div>")
+    cards = []
+    for c in ans.citations:
+        cards.append(
+            f'<div class="src-card"><div class="src-head"><span class="badge">{c.n}</span>'
+            f'<span class="src-file">{html.escape(c.source)}</span><span class="src-page">page {c.page}</span></div>'
+            f'<blockquote>{html.escape(c.quote)}</blockquote></div>'
+        )
+    return "".join(cards)
+
+
+def passages_markdown(passages: list[Retrieved] | None) -> str:
+    if not passages:
+        return "_Nothing retrieved yet._"
     parts = []
-    for i, c in enumerate(ans.retrieved, start=1):
-        snippet = c.text[:600].replace("\n", " ")
-        parts.append(f"**{i}. {c.source}, page {c.page}** · similarity `{c.score:.2f}` · keyword `{c.keyword_score:.1f}`\n\n> {snippet}")
+    for i, c in enumerate(passages, start=1):
+        snippet = " ".join(c.text.split())[:500]
+        parts.append(f"**[{i}] {c.source}, page {c.page}**\n\n> {snippet}…")
     return "\n\n".join(parts)
+
+
+def page_images(s: Session, ans: Answer) -> list | None:
+    out = []
+    for c in ans.citations:
+        data = s.pdfs.get(c.source)
+        if data:
+            img = Image.open(io.BytesIO(render_page(data, c.page, c.quote)))
+            out.append((img, f"[{c.n}] {c.source} — page {c.page}"))
+    return out or None
+
+
+def _stream_view(raw: str) -> str:
+    text = re.sub(r"\s*\[\d*\]?$", "", re.sub(r"\s*\[\d+\]", "", raw))  # numbers are final only at the end
+    if text.strip().lower().startswith("i don"):
+        return '<span class="thinking">Checking…</span>'
+    return text + " ▌"
 
 
 # ---------------- event handlers ----------------
 def on_load(request: gr.Request):
-    return docs_markdown(get_session(request))
+    return docs_html(get_session(request))
 
 
 def on_upload(files: list[str] | None, request: gr.Request):
     s = get_session(request)
-    notes = []
+    notes, added = [], False
     for path in files or []:
         p = Path(path)
-        n = s.add(p.name, p.read_bytes())
+        try:
+            n = s.add(p.name, p.read_bytes())
+        except Exception:
+            traceback.print_exc()
+            notes.append(f"⚠️ {html.escape(p.name)} couldn't be read as a PDF.")
+            continue
         if n == 0:
-            notes.append(f"⚠️ `{p.name}` has no text layer (scanned PDF?) and can't be searched.")
-    md = docs_markdown(s)
-    return (md + ("\n\n" + "\n".join(notes) if notes else "")), None
+            notes.append(f"⚠️ {html.escape(p.name)} has no text layer (scanned images?), so it can't be searched.")
+        added = added or (n > 0 and p.name not in SAMPLE_NAMES)
+    if added:  # your own files replace the samples, so answers come from them (removed last: no empty index)
+        for name in list(s.pdfs):
+            if name in SAMPLE_NAMES:
+                s.remove(name)
+    return docs_html(s, "<br>".join(notes)), None
 
 
 def on_samples(request: gr.Request):
     s = get_session(request)
     s.load_samples()
-    return docs_markdown(s)
+    return docs_html(s)
 
 
 def on_clear(request: gr.Request):
     s = get_session(request)
-    s.qa.store.reset()
-    s.pdfs.clear()
-    return docs_markdown(s), [], None, "", ""
+    s.clear()
+    return docs_html(s), [], None, sources_html(None), passages_markdown(None)
 
 
-def ask(question: str, history: list | None = None, top_k: int = 6, threshold: float = 0.40,
-        max_sentences: int = 2, request: gr.Request = None):
-    """Answer a question from the uploaded PDFs, quoting the documents with file and page citations.
+def ask(question: str, history: list | None, request: gr.Request):
+    """Answer a question from the uploaded PDFs, with file + page citations.
 
-    Args:
-        question: The question to answer from the documents.
-        history: Chat history (list of {"role", "content"} messages).
-        top_k: How many passages to retrieve (the first page of each document is added too).
-        threshold: Quote mode only: confidence below which the answer is "I don't know".
-        max_sentences: Quote mode only: maximum sentences quoted in the answer.
-
-    Returns:
-        Updated chat history, highlighted source pages, citation details and retrieved chunks.
+    Streams the answer as it is written. Returns the chat history, highlighted cited pages,
+    source cards and the passages the model read.
     """
     history = list(history or [])
     question = (question or "").strip()
     if not question:
-        return history, None, "", "", ""
+        yield history, gr.skip(), gr.skip(), gr.skip(), ""
+        return
     s = get_session(request)
-    s.qa.s.min_confidence, s.qa.s.max_sentences = float(threshold), int(max_sentences)
-    if GENERATE:
-        s.qa.s.llm_top_k = int(top_k)
-    else:
-        s.qa.s.top_k = int(top_k)
-    ans = s.qa.ask(question)
+    history.append({"role": "user", "content": question})
+    if s.qa.store.count() == 0:
+        history.append({"role": "assistant", "content": "Upload a PDF first (or load the sample PDFs)."})
+        yield history, None, sources_html(None), passages_markdown(None), ""
+        return
 
-    history += [{"role": "user", "content": question}, {"role": "assistant", "content": format_answer(ans)}]
+    history.append({"role": "assistant", "content": '<span class="thinking">Searching your documents…</span>'})
+    yield history, None, sources_html(None), "", ""
 
-    gallery, cites = [], []
-    for c in ans.citations:
-        data = s.pdfs.get(c.source)
-        if data:
-            img = Image.open(io.BytesIO(render_page(data, c.page, c.quote)))
-            gallery.append((img, f"[{c.n}] {c.source} — page {c.page}"))
-        cites.append(f"**[{c.n}] {c.source}, page {c.page}**\n\n> {c.quote}")
-    if ans.refused:
-        cites_md = "_No citation: the closest passages didn't answer the question, so the app didn't guess._"
+    if LLM is None:
+        ans = s.qa.ask(question)
     else:
-        cites_md = "\n\n".join(cites)
-    return history, (gallery or None), cites_md, chunks_markdown(ans), ""
+        prep = s.qa.prepare(question)
+        raw = ""
+        if prep.passages:
+            history[-1]["content"] = '<span class="thinking">Reading the relevant pages…</span>'
+            yield history, gr.skip(), gr.skip(), passages_markdown(prep.passages), ""
+            last = 0.0
+            for piece in LLM.stream(prep.messages):
+                raw += piece
+                if time.perf_counter() - last > 0.15:  # don't flood the browser
+                    history[-1]["content"] = _stream_view(raw)
+                    yield history, gr.skip(), gr.skip(), gr.skip(), ""
+                    last = time.perf_counter()
+        ans = s.qa.finalize(prep, raw)
+
+    history[-1]["content"] = format_answer(ans)
+    yield history, page_images(s, ans), sources_html(ans), passages_markdown(ans.retrieved), ""
 
 
 def on_unload(request: gr.Request):
@@ -223,68 +277,116 @@ def on_unload(request: gr.Request):
 
 # ---------------- layout ----------------
 CSS = """
-#col-container { max-width: 1200px; margin: 0 auto; }
-.dark .gradio-container { color: var(--body-text-color); }
-#chat sup { color: var(--color-accent); font-weight: 600; }
+.gradio-container { max-width: 1280px !important; margin: 0 auto !important; }
+#hero { padding: 18px 4px 6px; }
+#hero h1 { font-size: 1.9rem; font-weight: 800; margin: 0 0 4px; letter-spacing: -0.02em; }
+#hero p { margin: 0; color: var(--body-text-color-subdued); font-size: 1rem; max-width: 900px; }
+.badges { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.badges span { font-size: .8rem; padding: 4px 10px; border-radius: 999px;
+  background: var(--color-accent-soft); color: var(--color-accent); font-weight: 600; }
+.card { border: 1px solid var(--border-color-primary) !important; border-radius: 16px !important;
+  padding: 14px !important; background: var(--background-fill-primary) !important; }
+.section-title { font-weight: 700; font-size: 1rem; margin: 2px 0 8px; }
+.docs-count { font-size: .85rem; color: var(--body-text-color-subdued); margin-bottom: 6px; }
+.doc-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 6px; }
+.doc-list li { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 10px;
+  background: var(--background-fill-secondary); font-size: .9rem; margin: 0; }
+.doc-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.doc-meta { font-size: .75rem; color: var(--body-text-color-subdued); white-space: nowrap; }
+.empty { color: var(--body-text-color-subdued); font-size: .9rem; padding: 10px 2px; }
+.note { margin-top: 8px; font-size: .85rem; color: #e5484d; }
+.tips { font-size: .82rem; color: var(--body-text-color-subdued); line-height: 1.55; }
+#chat sup { color: var(--color-accent); font-weight: 700; margin-left: 1px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.chip { font-size: .75rem; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--border-color-primary);
+  background: var(--background-fill-secondary); }
+.ans-meta { margin-top: 8px; font-size: .72rem; color: var(--body-text-color-subdued); }
+.thinking { color: var(--body-text-color-subdued); font-style: italic; }
+#ask-row { align-items: stretch; gap: 8px; }
+#ask-btn { min-width: 90px; }
+.src-card { border: 1px solid var(--border-color-primary); border-radius: 12px; padding: 10px 12px; margin-bottom: 10px;
+  background: var(--background-fill-secondary); }
+.src-head { display: flex; align-items: center; gap: 8px; font-size: .85rem; margin-bottom: 6px; }
+.badge { display: inline-flex; width: 22px; height: 22px; border-radius: 50%; align-items: center; justify-content: center;
+  background: var(--color-accent); color: white; font-weight: 700; font-size: .75rem; flex: none; }
+.src-file { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.src-page { margin-left: auto; color: var(--body-text-color-subdued); white-space: nowrap; }
+.src-card blockquote { margin: 0; padding-left: 10px; border-left: 3px solid var(--color-accent); font-size: .88rem; }
 footer { display: none !important; }
+@media (max-width: 768px) {
+  #hero h1 { font-size: 1.45rem; }
+  #hero p { font-size: .92rem; }
+  #main-row { flex-direction: column !important; }
+  #chat-col { order: -1; }
+  .hide-mobile { display: none; }
+}
+"""
+
+THEME = gr.themes.Soft(
+    primary_hue="indigo", secondary_hue="violet", neutral_hue="slate", radius_size="lg",
+    font=[gr.themes.GoogleFont("Inter"), "ui-sans-serif", "system-ui", "sans-serif"],
+)
+
+HERO = f"""
+<div id="hero">
+  <h1>📄 Document Q&amp;A with Citations</h1>
+  <p>Upload a PDF and ask anything about it, in your own words (spelling mistakes are fine).
+  Every answer shows the <b>file and page</b> it comes from, and the app says <b>“I don't know”</b> instead of guessing.</p>
+  <div class="badges"><span>🔑 No API key</span><span>🧠 {html.escape(MODEL_NAME)} on CPU</span>
+  <span>📍 File + page citations</span><span>🖍️ Highlighted source page</span><span>♾️ No usage limit</span></div>
+</div>
 """
 
 with gr.Blocks(title="Document Q&A with Citations") as demo:
-    with gr.Column(elem_id="col-container"):
-        gr.Markdown(
-            "# 📄 Document Q&A with Citations\n"
-            "Ask questions about PDFs. Every answer cites **file + page**, the source page is shown with the supporting "
-            "sentence **highlighted**, and the app says **“I don't know”** when the documents don't say. "
-            + ("Answers are written by the open **Qwen2.5-7B-Instruct** model on a free ZeroGPU, using only the "
-               "retrieved passages: no API key, $0 per question. " if GENERATE else
-               "Running without a GPU, so answers are quoted sentences: no API key, $0 per question. ") +
-            "Three sample PDFs are already loaded, so try a question or upload your own."
-        )
-        with gr.Row(equal_height=False):
-            with gr.Column(scale=1, min_width=280):
-                upload = gr.File(label="Upload PDFs", file_types=[".pdf"], file_count="multiple", height=130)
-                docs = gr.Markdown()
-                with gr.Row():
-                    samples_btn = gr.Button("Load samples", size="sm")
-                    clear_btn = gr.Button("Clear all", size="sm", variant="stop")
-                with gr.Accordion("⚙️ Settings", open=False):
-                    top_k = gr.Slider(1, 10, value=6 if GENERATE else 4, step=1, label="Passages to retrieve")
-                    threshold = gr.Slider(0.0, 1.0, value=0.40, step=0.05, label="\"I don't know\" threshold (quote mode)",
-                                          info="Below this confidence the app refuses instead of guessing.")
-                    max_sent = gr.Slider(1, 4, value=2, step=1, label="Max sentences (quote mode)")
-            with gr.Column(scale=2, min_width=320):
-                chat = gr.Chatbot(elem_id="chat", height=380, label="Answers",
-                                  placeholder="Ask about the sample handbook, product manual or annual report…")
-                with gr.Row():
-                    question = gr.Textbox(show_label=False, placeholder="Ask a question about your documents",
-                                          container=False, scale=5, autofocus=True)
-                    ask_btn = gr.Button("Ask", variant="primary", scale=1, min_width=80)
-                gr.Examples(EXAMPLES, inputs=[question], label="Try these (sample documents)")
+    gr.HTML(HERO)
+    with gr.Row(equal_height=False, elem_id="main-row"):
+        with gr.Column(scale=4, min_width=290, elem_classes="card", elem_id="docs-col"):
+            gr.HTML('<div class="section-title">📚 Your documents</div>')
+            upload = gr.File(label="Upload PDFs", file_types=[".pdf"], file_count="multiple", height=120)
+            docs = gr.HTML()
+            with gr.Row():
+                samples_btn = gr.Button("Load sample PDFs", size="sm", variant="secondary")
+                clear_btn = gr.Button("Remove all", size="sm", variant="stop")
+            gr.HTML(
+                '<div class="tips hide-mobile"><b>Try asking</b><br>• What is this document about?<br>• What is the title? Who is '
+                "the author?<br>• Summarize the conclusion<br>• List the requirements or steps<br>• How much is the fee?"
+                "<br><br>Your uploads stay in this browser session only and replace the sample PDFs.</div>"
+            )
+        with gr.Column(scale=8, min_width=330, elem_classes="card", elem_id="chat-col"):
+            chat = gr.Chatbot(elem_id="chat", height=520, show_label=False, buttons=["copy"],
+                              placeholder="<div style='text-align:center;opacity:.75'><h3>Ask about your PDFs</h3>"
+                                          "Answers come with [n] citations to the file and page.</div>")
+            with gr.Row(elem_id="ask-row"):
+                question = gr.Textbox(show_label=False, placeholder="Ask anything about your documents…",
+                                      container=False, scale=8, autofocus=True, max_lines=4)
+                ask_btn = gr.Button("Ask ➤", variant="primary", scale=1, elem_id="ask-btn")
+            gr.Examples(EXAMPLES, inputs=[question], label="Examples (sample PDFs)", examples_per_page=6)
 
-        with gr.Row(equal_height=False):
-            with gr.Column(scale=3, min_width=320):
-                pages = gr.Gallery(label="Cited pages (quote highlighted)", columns=1, height=520,
-                                   object_fit="contain", show_label=True, preview=True)
-            with gr.Column(scale=2, min_width=280):
-                cites = gr.Markdown(label="Citations")
-                with gr.Accordion("🔎 Retrieved chunks", open=False):
-                    chunks = gr.Markdown()
+    with gr.Row(equal_height=False):
+        with gr.Column(scale=7, min_width=330, elem_classes="card"):
+            gr.HTML('<div class="section-title">🖍️ Cited pages (supporting sentence highlighted)</div>')
+            pages = gr.Gallery(show_label=False, columns=1, height=560, object_fit="contain", preview=True)
+        with gr.Column(scale=5, min_width=290, elem_classes="card"):
+            gr.HTML('<div class="section-title">📎 Sources</div>')
+            cites = gr.HTML(sources_html(None))
+            with gr.Accordion("🔎 Passages read for the last answer", open=False):
+                chunks = gr.Markdown()
 
-        gr.Markdown(
-            "<sub>Hybrid retrieval (MiniLM embeddings + BM25) over Chroma + section-heading lookup · "
-            "quote mode scores 100% answer, citation and refusal accuracy on 20 test questions · "
-            "[Source on GitHub](https://github.com/Sahilpatil0008/Document-Q-A-with-Citations)</sub>"
-        )
+    gr.HTML(
+        '<div class="tips" style="text-align:center;margin-top:8px">Hybrid search (MiniLM embeddings + BM25) over '
+        "Chroma · spelling correction from your documents' words · title-page and section lookup · "
+        f"{html.escape(MODEL_NAME)} via llama.cpp · "
+        '<a href="https://github.com/Sahilpatil0008/Document-Q-A-with-Citations" target="_blank">Source on GitHub</a></div>'
+    )
 
     demo.load(on_load, outputs=docs, api_visibility="private")
     upload.upload(on_upload, inputs=upload, outputs=[docs, upload], api_name="upload", api_visibility="undocumented")
     samples_btn.click(on_samples, outputs=docs, api_visibility="private")
     clear_btn.click(on_clear, outputs=[docs, chat, pages, cites, chunks], api_visibility="private")
     outputs = [chat, pages, cites, chunks, question]
-    inputs = [question, chat, top_k, threshold, max_sent]
-    ask_btn.click(ask, inputs=inputs, outputs=outputs, api_name="ask")
-    question.submit(ask, inputs=inputs, outputs=outputs, api_visibility="private")
+    ask_btn.click(ask, inputs=[question, chat], outputs=outputs, api_name="ask", concurrency_limit=2)
+    question.submit(ask, inputs=[question, chat], outputs=outputs, api_visibility="private", concurrency_limit=2)
     demo.unload(on_unload)
 
 if __name__ == "__main__":
-    demo.launch(theme=gr.themes.Citrus(), css=CSS)
+    demo.launch(theme=THEME, css=CSS)

@@ -83,3 +83,61 @@ def split_sentences(text: str) -> list[str]:
                 merged.append(piece)
         out.extend(m.strip() for m in merged if len(m.strip()) > 2)
     return out
+
+
+def edit_distance(a: str, b: str, limit: int = 2) -> int:
+    """Levenshtein distance (with adjacent swaps), giving up early once it exceeds `limit`."""
+    if abs(len(a) - len(b)) > limit:
+        return limit + 1
+    prev2, prev = None, list(range(len(b) + 1))
+    for i in range(1, len(a) + 1):
+        cur = [i] + [0] * len(b)
+        for j in range(1, len(b) + 1):
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] != b[j - 1]))
+            if prev2 is not None and i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                cur[j] = min(cur[j], prev2[j - 2] + 1)
+        if min(cur) > limit:
+            return limit + 1
+        prev2, prev = prev, cur
+    return prev[-1]
+
+
+# Common question words people misspell; corrected even though they aren't in the documents
+QUESTION_WORDS = set("""
+what which who whom whose when where why how is are was were does did do the this that these those
+title project name names team members member guide author authors university college summary summarize
+explain describe abstract introduction conclusion objective objectives scope future problem statement
+document report about list give tell many much cost price date total result results method methods used use
+""".split())
+
+
+def correct_spelling(question: str, vocab: dict[str, int], english: set[str] | frozenset = frozenset()) -> str:
+    """Fix misspelled words in a question using the documents' own vocabulary (word -> count).
+
+    "wat is the titel of projct" -> "what is the title of project". Words that are already known,
+    short, or numbers are kept, and so are real English words (`english`), so "annual" isn't turned
+    into "manual" just because the document says "manual". Among close candidates the most frequent
+    word in the documents wins.
+    """
+    def fix(m: re.Match) -> str:
+        w = m.group(0)
+        low = w.lower()
+        if len(low) < 3 or low in vocab or low in QUESTION_WORDS or low in STOPWORDS or low in english:
+            return w
+        limit = 1 if len(low) <= 5 else 2
+        best, best_key = None, None
+        for cand in list(QUESTION_WORDS) + list(vocab):
+            if abs(len(cand) - len(low)) > limit:
+                continue
+            if len(low) <= 4 and (cand[0] != low[0] or (cand not in QUESTION_WORDS and vocab.get(cand, 0) < 5)):
+                continue  # short words: only fix to common words, or "cup" turns into some rare acronym
+            d = edit_distance(low, cand, limit)
+            if d <= limit:
+                key = (d, -vocab.get(cand, 1000 if cand in QUESTION_WORDS else 0))
+                if best_key is None or key < best_key:
+                    best, best_key = cand, key
+        if best is None:
+            return w
+        return best.capitalize() if w[0].isupper() else best
+
+    return re.sub(r"[A-Za-z]+", fix, question)

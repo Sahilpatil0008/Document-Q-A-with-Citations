@@ -12,8 +12,8 @@
       "refusal_acc": 1,
       "faithfulness": 1.0,
       "relevance": 0.7080588235294117,
-      "latency_ms_avg": 16.19,
-      "latency_ms_p95": 102.9,
+      "latency_ms_avg": 16.12,
+      "latency_ms_p95": 113.0,
       "cost_usd_per_query": 0.0,
       "chunks": 12
     },
@@ -28,8 +28,8 @@
       "refusal_acc": 1,
       "faithfulness": 1.0,
       "relevance": 0.7080588235294117,
-      "latency_ms_avg": 16.73,
-      "latency_ms_p95": 109.8,
+      "latency_ms_avg": 16.235,
+      "latency_ms_p95": 105.7,
       "cost_usd_per_query": 0.0,
       "chunks": 12
     },
@@ -44,8 +44,8 @@
       "refusal_acc": 1,
       "faithfulness": 1.0,
       "relevance": 0.7080588235294117,
-      "latency_ms_avg": 16.015,
-      "latency_ms_p95": 100.6,
+      "latency_ms_avg": 16.28,
+      "latency_ms_p95": 105.4,
       "cost_usd_per_query": 0.0,
       "chunks": 12
     }

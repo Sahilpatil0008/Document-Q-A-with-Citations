@@ -1,7 +1,8 @@
-# gradio, spaces, torch and huggingface_hub are preinstalled on Spaces: don't list them
+# gradio, spaces and huggingface_hub are preinstalled on Spaces: don't list them
 pymupdf>=1.24
 chromadb>=1.0
 # chromadb's built-in ONNX embedder breaks with tokenizers 1.x
 tokenizers<0.23
 numpy>=1.26
-transformers>=4.56
+# llama.cpp for the CPU model: a portable AVX2 build (no native-CPU tuning) stored in this Space
+llama-cpp-python @ https://huggingface.co/spaces/sahilpatil8205/document-q-a-with-citations/resolve/main/wheels/llama_cpp_python-0.3.38-py3-none-linux_x86_64.whl
