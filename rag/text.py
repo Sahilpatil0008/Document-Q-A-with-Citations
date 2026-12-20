@@ -103,12 +103,13 @@ def edit_distance(a: str, b: str, limit: int = 2) -> int:
 
 
 # Common question words people misspell; corrected even though they aren't in the documents
-QUESTION_WORDS = set("""
+QUESTION_WORD_LIST = """
 what which who whom whose when where why how is are was were does did do the this that these those
 title project name names team members member guide author authors university college summary summarize
 explain describe abstract introduction conclusion objective objectives scope future problem statement
 document report about list give tell many much cost price date total result results method methods used use
-""".split())
+""".split()  # order breaks ties: "wat" -> "what", not "was"
+QUESTION_WORDS = set(QUESTION_WORD_LIST)
 
 
 def correct_spelling(question: str, vocab: dict[str, int], english: set[str] | frozenset = frozenset()) -> str:
@@ -126,14 +127,14 @@ def correct_spelling(question: str, vocab: dict[str, int], english: set[str] | f
             return w
         limit = 1 if len(low) <= 5 else 2
         best, best_key = None, None
-        for cand in list(QUESTION_WORDS) + list(vocab):
+        for rank, cand in enumerate(list(dict.fromkeys(QUESTION_WORD_LIST)) + sorted(vocab)):
             if abs(len(cand) - len(low)) > limit:
                 continue
             if len(low) <= 4 and (cand[0] != low[0] or (cand not in QUESTION_WORDS and vocab.get(cand, 0) < 5)):
                 continue  # short words: only fix to common words, or "cup" turns into some rare acronym
             d = edit_distance(low, cand, limit)
             if d <= limit:
-                key = (d, -vocab.get(cand, 1000 if cand in QUESTION_WORDS else 0))
+                key = (d, -vocab.get(cand, 1000 if cand in QUESTION_WORDS else 0), rank)
                 if best_key is None or key < best_key:
                     best, best_key = cand, key
         if best is None:
