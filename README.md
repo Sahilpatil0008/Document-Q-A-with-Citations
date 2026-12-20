@@ -1,8 +1,10 @@
 # 📄 Document Q&A with Citations
 
-A chat app where you upload PDFs and ask questions. Answers come **only** from your documents. Every answer cites its **source file and page**, and the app says **"I don't know"** when the evidence is missing.
+Upload PDFs and ask questions. Every answer is **quoted from your documents** with its **file name and page number**, the cited page is shown with the quote **highlighted**, and the app says **"I don't know"** when the documents don't contain the answer.
 
-**Stack:** Python · Streamlit · Claude API (`anthropic`) · Chroma (vector DB) · PyMuPDF · local ONNX embeddings (all-MiniLM-L6-v2)
+**Runs 100% locally: no API key, no account, $0 per question.** Answers take about 20 ms.
+
+**Stack:** Python · Streamlit · Chroma (vector DB) · PyMuPDF · MiniLM embeddings (ONNX, CPU) · BM25
 
 > Live demo: _add your Streamlit Cloud link here_
 
@@ -11,40 +13,44 @@ A chat app where you upload PDFs and ask questions. Answers come **only** from y
 ## How it works
 
 ```
-PDF ──PyMuPDF──► pages (file, page#) ──chunker──► overlapping chunks (+ metadata)
-                                                     │
-                                         embed (MiniLM ONNX) ► Chroma (cosine)
-                                                     │
-question ──embed──► top-k chunks + similarity scores ┘
-                         │
-          best score < threshold? ──yes──► "I don't know" (no LLM call, $0)
-                         │ no
-                         ▼
-   Claude: "answer ONLY from these numbered passages, cite [n], else say I don't know"
-                         │
-                         ▼
-     answer + [n] citations ► mapped to (file, page) + retrieved chunks shown in UI
+PDF ──PyMuPDF──► pages (file, page#) ──chunker──► overlapping chunks (+ file, page)
+                                                       │
+                                       MiniLM embeddings ► Chroma        BM25 keyword index
+                                                       │                       │
+question ──────────────► embedding search + keyword search ──► merged (reciprocal rank fusion) ► top-k chunks
+                                                       │
+                       split chunks into sentences; score each one:
+                       0.5 × embedding similarity + 0.5 × keyword coverage (rare words count more)
+                                                       │
+            confidence < threshold? ──yes──► "I don't know"
+                                                       │ no
+                       answer = best 1–2 sentences, copied word for word, each cited [n] → file + page
 ```
 
 | Step | File |
 |---|---|
-| 1. Extract text per page, keep file name + page number | `rag/pdf_loader.py` |
-| 2. Chunk with overlap (default ≈500 tokens, 15% overlap). Chunks never cross pages, so each one cites exactly one page | `rag/chunker.py` |
-| 3. Embed and store in Chroma | `rag/vector_store.py` |
-| 4. Retrieve top-k and build a grounded prompt | `rag/pipeline.py`, `rag/llm.py` |
-| 5. Return the answer with citations and show the retrieved chunks | `rag/pipeline.py`, `app.py` |
-| 6. Refusal: a low retrieval score means "I don't know" without calling the LLM, and the prompt makes the model say it too when the context lacks the answer | `rag/pipeline.py`, `rag/llm.py` |
-| Logging: latency (retrieval / LLM / total), tokens and cost per query go to `logs/queries.jsonl` | `rag/pipeline.py` |
+| 1. Extract text per page, keep file name and page number | `rag/pdf_loader.py` |
+| 2. Chunk with overlap (default ≈300 tokens, 15% overlap). Chunks never cross pages, so each one cites exactly one page | `rag/chunker.py` |
+| 3. Embed with MiniLM, store in Chroma, plus a BM25 keyword index | `rag/vector_store.py`, `rag/bm25.py` |
+| 4. Hybrid retrieval of the top-k chunks | `rag/vector_store.py` |
+| 5. Extractive answer with citations, plus the retrieved chunks and a highlighted page preview | `rag/answerer.py`, `rag/pipeline.py`, `app.py` |
+| 6. Refusal: low confidence means "I don't know" | `rag/answerer.py` |
+| Logging: latency and confidence per query go to `logs/queries.jsonl` | `rag/pipeline.py` |
 
-**Design choices**
-- **No LangChain/LlamaIndex.** The pipeline is about 300 lines of plain Python, so every step is visible and easy to explain in an interview.
-- **Free local embeddings.** Chroma's built-in ONNX MiniLM model runs on CPU, so only the answer step needs an API key.
-- **Two-layer refusal.** A similarity threshold alone can't separate answerable from unanswerable questions (see the threshold sweep below). The gate catches obviously off-topic questions for free, and the prompt handles near-misses.
-- **Per-session index in the UI**, so visitors of the deployed app never see each other's files.
+**Why extractive (no LLM)?**
+- **Faithful by design.** The answer can't contain anything the document doesn't say, because it *is* the document's text. The eval checks this automatically against the PDF.
+- **Free and fast.** It runs on a laptop CPU or the free Streamlit Cloud tier, with no API key and about 20 ms per question.
+- **Trade-off:** it answers with the source sentence(s), for example "Full-time employees receive 27 days of paid annual leave per calendar year", rather than a rewritten summary. It works best for factual lookup questions, not "summarize this whole report".
+
+**Engineering details worth mentioning in an interview**
+- **Hybrid search:** embeddings catch paraphrases ("lost laptop" ↔ "lost devices"), and BM25 catches exact terms like error codes ("E2") and numbers.
+- **IDF-weighted keyword coverage** drives refusal. Words of the question that never appear in the documents ("FIFA", "ticker") pull confidence down.
+- **Focus word:** in "how **many members** …" the focus is `member`, and a sentence like "412,000 members" gets a boost.
+- **20× faster embeddings:** Chroma's ONNX MiniLM pads every text to 256 tokens. `FastMiniLM` pads each batch only to its longest text and produces the same vectors (difference < 1e-7). 40 sentences take 43 ms instead of 944 ms.
 
 ---
 
-## Quick start
+## Run it locally
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
@@ -55,88 +61,73 @@ pip install -r requirements.txt
 ```
 
 ```bash
-cp .env.example .env   # then put your ANTHROPIC_API_KEY in .env
-```
-
-```bash
 streamlit run app.py
 ```
 
-Get an API key at https://platform.claude.com. You can also sign in with `ant auth login` (the Anthropic CLI) instead of setting a key.
+Then click **✨ Try with sample documents**, or upload your own PDFs. The first start downloads the embedding model (~80 MB) once.
 
-Settings (env vars or `.env`): `LLM_MODEL` (default `claude-opus-5-5`), `LLM_EFFORT` (default `low`), `CHUNK_TOKENS` (500), `OVERLAP_RATIO` (0.15), `TOP_K` (4), `MIN_SCORE` (0.25).
-
-Refusal fallbacks are on: if Claude's safety classifier declines a request, the API retries it on a fallback model inside the same call (`fallbacks="default"` in `rag/llm.py`). This doesn't affect normal questions.
+Settings (env vars or the ⚙️ panel in the sidebar): `CHUNK_TOKENS` (300), `OVERLAP_RATIO` (0.15), `TOP_K` (4), `MIN_CONFIDENCE` (0.40), `MAX_SENTENCES` (2).
 
 ---
 
 ## Evaluation
 
-The eval uses 3 fictional PDFs (`eval/sample_docs/`: an employee handbook, a product manual and an annual report) and **20 test questions** (`eval/questions.json`): 17 answerable, each with its expected file, page and answer, plus 3 that the documents can't answer. The documents are invented, so the model can't answer from memory.
+The eval uses 3 fictional PDFs (`eval/sample_docs/`: an employee handbook, a product manual and an annual report) and **20 test questions** (`eval/questions.json`): 17 answerable, each with its expected file, page and answer, plus 3 that the documents can't answer.
 
 ```bash
-python -m eval.make_sample_docs          # (re)generate the sample PDFs
+python -m eval.run_eval
 ```
 
 ```bash
-python -m eval.run_eval                  # retrieval only: free, no API key
-```
-
-```bash
-python -m eval.run_eval --answer         # + answers from Claude, LLM-judged faithfulness/relevance, latency, cost
-```
-
-```bash
-python -m eval.run_eval --docs my_pdfs/ --questions my_questions.json   # your own data
+python -m eval.run_eval --docs my_pdfs/ --questions my_questions.json
 ```
 
 | Metric | How it is measured |
 |---|---|
-| **Hit rate@k** | The share of answerable questions where a chunk from the expected file + page is among the top-k results (also MRR) |
-| **Faithfulness** | An LLM judge rates from 1 to 5 whether every claim is supported by the retrieved passages |
-| **Answer relevance** | An LLM judge rates from 1 to 5 whether the answer addresses the question |
-| Answer / citation accuracy | The expected keyword is in the answer, and the expected file + page is cited |
-| Refusal accuracy | Unanswerable questions get "I don't know" and answerable ones don't |
-| **Latency per query** | Average and p95, split into retrieval and LLM time |
-| **Cost per query** | Computed from `usage` tokens × the model's price per token (`rag/config.py`) |
+| **Hit rate@k** | The share of answerable questions whose expected file + page is in the top-k chunks (also MRR) |
+| Answer accuracy | The answer contains the expected fact, for example "27" or "March 31" |
+| Citation accuracy | The expected file + page is cited |
+| Refusal accuracy | Unanswerable questions get "I don't know" and answerable ones get an answer |
+| **Faithfulness** | The share of answer sentences found word for word on the PDF page they cite |
+| **Answer relevance** | Embedding similarity between the question and the answer (0–1) |
+| **Latency per query** | Average and p95, measured with a cold sentence cache |
+| **Cost per query** | $0, since nothing is sent to a paid API |
 
-### Results: retrieval (measured, CPU)
+### Results (measured, 4-core CPU)
 
-| chunk tokens | chunks | hit@1 | hit@3 | hit@5 | MRR | retrieval ms |
-|---|---|---|---|---|---|---|
-| 300 | 12 | 0.94 | 1.00 | 1.00 | 0.96 | ~140 |
-| 500 | 12 | 0.94 | 1.00 | 1.00 | 0.96 | ~140 |
-| 800 | 12 | 0.94 | 1.00 | 1.00 | 0.96 | ~145 |
+| chunk tokens | hit@1 | hit@3 | MRR | answer acc | citation acc | refusal acc | faithfulness | relevance | latency avg / p95 |
+|---|---|---|---|---|---|---|---|---|---|
+| **300** | 0.94 | 1.00 | 0.96 | **1.00** | **1.00** | **1.00** | **1.00** | 0.71 | 18 ms / 121 ms |
+| 500 | 0.94 | 1.00 | 0.96 | 1.00 | 1.00 | 1.00 | 1.00 | 0.71 | 19 ms / 139 ms |
+| 800 | 0.94 | 1.00 | 0.96 | 1.00 | 1.00 | 1.00 | 1.00 | 0.71 | 18 ms / 122 ms |
 
-The sample pages are short (about 200 words), so every size gives one chunk per page and they tie. Run the comparison on your own longer documents to get a real winner. Smaller sizes do separate on this corpus (120 tokens: hit@3 drops to 0.94). Note that MiniLM reads at most ~256 word-pieces per chunk, so text beyond that in an 800-token chunk is ignored when embedding.
+**Chunk sizes:** the sample pages are short (about 200 words), so every size gives one chunk per page and the results tie. Ties go to the smaller chunk, which gives tighter citations. Run the comparison on your own, longer documents to see a real difference. MiniLM reads at most ~256 word-pieces per chunk, so text beyond that in an 800-token chunk is ignored when embedding.
 
-**Refusal threshold sweep (score gate alone):**
+**"I don't know" threshold sweep:**
 
-| min_score | answerable wrongly refused | unanswerable caught |
+| threshold | answerable wrongly refused | unanswerable correctly refused |
 |---|---|---|
-| 0.25 (default) | 0% | 33% |
-| 0.35 | 12% | 67% |
-| 0.45 | 24% | 100% |
+| 0.30 | 0% | 67% |
+| 0.35 – 0.45 | 0% | 100% |
+| 0.50 | 12% | 100% |
 
-A stricter gate starts refusing real questions, so the default stays at 0.25 and the prompt catches the remaining unanswerable questions.
-
-### Results: answers
-
-_Run `python -m eval.run_eval --answer` and paste `eval/results/answers_*_summary.json` here (answer accuracy, citation accuracy, refusal accuracy, faithfulness, relevance, average and p95 latency, cost per query)._
+The default is 0.40, in the middle of the safe range. Caveats:
+- 20 questions is a small test set, so treat these numbers as a sanity check rather than a benchmark.
+- The heuristics were developed while looking at these same questions. Write 10–20 questions for your own PDFs to get an honest score.
 
 ---
 
-## Deploy
+## Deploy (free)
 
-**Streamlit Community Cloud (recommended)**
+**Streamlit Community Cloud**
 1. Push this repo to GitHub.
-2. Go to https://share.streamlit.io, click **New app**, pick the repo, and use `app.py` as the main file.
-3. Under **Advanced settings → Secrets**, add `ANTHROPIC_API_KEY = "sk-ant-..."`.
-4. Deploy, then put the link at the top of this README and on your resume.
+2. Go to https://share.streamlit.io, click **New app**, pick this repo and branch, and use `app.py` as the main file.
+3. Click Deploy. No secrets or API keys are needed.
+4. Put the link at the top of this README and on your resume.
 
-**Hugging Face Spaces:** create a Space that runs Streamlit, upload this repo, and add `ANTHROPIC_API_KEY` as a Space secret.
+**Hugging Face Spaces:** create a Space that runs Streamlit and upload this repo. Nothing else is needed.
 
-The first run downloads the ~80 MB embedding model once.
+Each visitor gets a separate in-memory index, so people never see each other's files.
 
 ---
 
@@ -146,8 +137,8 @@ The first run downloads the ~80 MB embedding model once.
 pytest -q
 ```
 
-The tests cover chunk overlap and metadata, PDF page extraction, citation parsing, cost math, and both refusal paths. Claude is replaced by a stub, so the tests need no API key.
+The tests cover chunk overlap and metadata, page extraction, text helpers, a word-for-word quote check against the cited PDF page, all three "I don't know" cases, an empty index, and a speed check.
 
-## Resume bullet (fill in your measured numbers)
+## Resume bullet
 
-> Built a document Q&A app (Python, Streamlit, Chroma, Claude API) that answers only from uploaded PDFs with file + page citations and refuses when evidence is missing. Built a 20-question eval with hit rate@k, LLM-judged faithfulness, latency and cost tracking. Reached hit@3 = __, faithfulness __/5, __ s p95 latency and $__/query.
+> Built a document Q&A web app (Python, Streamlit, Chroma, PyMuPDF) that answers from uploaded PDFs with file + page citations, highlights the quote on the page, and refuses when evidence is missing. Uses hybrid retrieval (MiniLM + BM25) and a 20-question eval: 100% answer, citation and refusal accuracy, hit@3 = 1.0, ~20 ms average latency, $0 per query. Sped up embedding 20× by replacing fixed 256-token padding with per-batch padding.

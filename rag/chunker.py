@@ -27,16 +27,16 @@ def approx_tokens(text: str) -> int:
 
 
 def _split_words(text: str, size: int, overlap: int) -> list[str]:
-    words = re.sub(r"\s+", " ", text).strip().split(" ")
-    if not words or words == [""]:
+    """Windows of `size` words. Line breaks are kept so sentences/lists can be recovered later."""
+    words = re.findall(r"\S+\s*", text.strip())  # each word with its trailing whitespace
+    if not words:
         return []
     if len(words) <= size:
-        return [" ".join(words)]
+        return ["".join(words).strip()]
     step = max(1, size - overlap)
     pieces = []
     for start in range(0, len(words), step):
-        piece = words[start : start + size]
-        pieces.append(" ".join(piece))
+        pieces.append("".join(words[start : start + size]).strip())
         if start + size >= len(words):
             break
     return pieces

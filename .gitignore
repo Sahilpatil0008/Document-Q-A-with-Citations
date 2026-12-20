@@ -7,3 +7,4 @@ chroma_db/
 data/uploads/
 eval/results/*.csv
 .pytest_cache/
+logs/

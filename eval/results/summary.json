@@ -1,0 +1,53 @@
+{
+  "best_chunk_tokens": 300,
+  "runs": [
+    {
+      "chunk_tokens": 300,
+      "hit@1": 0.9411764705882353,
+      "hit@3": 1,
+      "hit@5": 1,
+      "mrr": 0.9607843137254902,
+      "answer_acc": 1,
+      "citation_acc": 1,
+      "refusal_acc": 1,
+      "faithfulness": 1.0,
+      "relevance": 0.7080588235294117,
+      "latency_ms_avg": 17.53,
+      "latency_ms_p95": 120.7,
+      "cost_usd_per_query": 0.0,
+      "chunks": 12
+    },
+    {
+      "chunk_tokens": 500,
+      "hit@1": 0.9411764705882353,
+      "hit@3": 1,
+      "hit@5": 1,
+      "mrr": 0.9607843137254902,
+      "answer_acc": 1,
+      "citation_acc": 1,
+      "refusal_acc": 1,
+      "faithfulness": 1.0,
+      "relevance": 0.7080588235294117,
+      "latency_ms_avg": 19.294999999999998,
+      "latency_ms_p95": 138.5,
+      "cost_usd_per_query": 0.0,
+      "chunks": 12
+    },
+    {
+      "chunk_tokens": 800,
+      "hit@1": 0.9411764705882353,
+      "hit@3": 1,
+      "hit@5": 1,
+      "mrr": 0.9607843137254902,
+      "answer_acc": 1,
+      "citation_acc": 1,
+      "refusal_acc": 1,
+      "faithfulness": 1.0,
+      "relevance": 0.7080588235294117,
+      "latency_ms_avg": 17.99,
+      "latency_ms_p95": 122.1,
+      "cost_usd_per_query": 0.0,
+      "chunks": 12
+    }
+  ]
+}
